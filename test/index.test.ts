@@ -13,6 +13,20 @@ import worker from "../index";
 import { env } from "cloudflare:workers";
 import { createExecutionContext, reset, waitOnExecutionContext } from "cloudflare:test";
 import { base64UrlEncode } from "../src/utils";
+import {
+  BLOB_DIGEST,
+  authorizedGet,
+  basicAuth,
+  catalogPage,
+  mainKeyEnv,
+  mint,
+  pathOf,
+  readOnlyKeyEnv,
+  request,
+  seedManifests,
+  seedSymlinkedBlob,
+  send,
+} from "./helpers";
 
 afterEach(async () => {
   await reset();
@@ -1296,7 +1310,7 @@ describe("token audience binding", async () => {
   ): Promise<{ token: string; publicKey: string }> {
     const [privateKey, publicKey] = await RegistryTokens.createPrivateAndPublicKey();
     const tokens = await newRegistryTokens(publicKey);
-    const token = await tokens.createToken("some-account-id", capabilities, 30, privateKey, audience);
+    const token = await tokens.createToken("some-account-id", capabilities, 30, privateKey, audience, ["*"]);
     return { token, publicKey };
   }
 
@@ -2527,4 +2541,207 @@ test("docker.io", () => {
       throw new Error(`Expected ${testCase[1]} on ${testCase[0]} but got ${isDocker}`);
     }
   }
+});
+
+const SCOPE_MANIFEST = "/v2/acme/app/manifests/latest";
+
+describe("read-only key over HTTP", () => {
+  test("a read-only token can pull", async () => {
+    const { testEnv, privateKey } = await readOnlyKeyEnv();
+    const token = await mint(privateKey, ["pull"], ["*"]);
+    const res = await send(authorizedGet(SCOPE_MANIFEST, token), testEnv);
+    expect([401, 403]).not.toContain(res.status);
+  });
+
+  test.each([
+    ["DELETE", SCOPE_MANIFEST],
+    ["PUT", SCOPE_MANIFEST],
+    ["POST", "/v2/acme/app/blobs/uploads/"],
+    ["POST", "/v2/acme/app/gc"],
+  ])("a read-only token claiming push is refused for %s %s", async (method, path) => {
+    const { testEnv, privateKey } = await readOnlyKeyEnv();
+    const token = await mint(privateKey, ["pull", "push"], ["*"]);
+    const res = await send(request(method, path, { Authorization: basicAuth(token) }), testEnv);
+    expect(res.status).toBe(401);
+  });
+
+  test("setting only the read-only key disables username and password login", async () => {
+    const { testEnv } = await readOnlyKeyEnv();
+    const withBasic = { ...testEnv, USERNAME: "admin", PASSWORD: "secret" };
+    const res = await send(request("GET", "/v2/", { Authorization: `Basic ${btoa("admin:secret")}` }), withBasic);
+    expect(res.status).toBe(401);
+  });
+});
+
+describe("route scope enforcement over HTTP", () => {
+  test("a token scoped to acme/* gets 403 for another repository", async () => {
+    const { testEnv, token } = await mainKeyEnv(["acme/*"]);
+    const res = await send(authorizedGet("/v2/other/app/manifests/latest", token), testEnv);
+    expect(res.status).toBe(403);
+  });
+
+  test("a 403 carries no WWW-Authenticate challenge", async () => {
+    const { testEnv, token } = await mainKeyEnv(["acme/*"]);
+    const res = await send(authorizedGet("/v2/other/app/manifests/latest", token), testEnv);
+    expect(res.headers.get("WWW-Authenticate")).toBeNull();
+  });
+
+  test("a token scoped to acme/app gets 403 for acme/app2", async () => {
+    const { testEnv, token } = await mainKeyEnv(["acme/app"]);
+    const res = await send(authorizedGet("/v2/acme/app2/tags/list", token), testEnv);
+    expect(res.status).toBe(403);
+  });
+
+  test("a token scoped to acme/* is not denied for an in-scope repository", async () => {
+    const { testEnv, token } = await mainKeyEnv(["acme/*"]);
+    const res = await send(authorizedGet("/v2/acme/app/tags/list", token), testEnv);
+    expect(res.status).not.toBe(403);
+  });
+});
+
+describe("catalog filtered by scope", () => {
+  test("lists only repositories inside the scope", async () => {
+    await seedManifests(["acme/a", "acme/b", "other/c"]);
+    const { testEnv, token } = await mainKeyEnv(["acme/*"]);
+    const page = await catalogPage("/v2/_catalog", token, testEnv);
+    expect(page.repositories).toEqual(["acme/a", "acme/b"]);
+  });
+
+  test("a wildcard scope lists every repository", async () => {
+    await seedManifests(["acme/a", "other/c"]);
+    const { testEnv, token } = await mainKeyEnv(["*"]);
+    const page = await catalogPage("/v2/_catalog", token, testEnv);
+    expect(page.repositories).toEqual(["acme/a", "other/c"]);
+  });
+
+  test("a full page is returned even when out-of-scope repositories sort first", async () => {
+    await seedManifests(["aaa/x", "aab/y", "acme/a", "acme/b"]);
+    const { testEnv, token } = await mainKeyEnv(["acme/*"]);
+    const page = await catalogPage("/v2/_catalog?n=1", token, testEnv);
+    expect(page.repositories).toEqual(["acme/a"]);
+  });
+
+  test("following the next link yields the remaining in-scope repositories", async () => {
+    await seedManifests(["aaa/x", "acme/a", "other/c", "acme/b"]);
+    const { testEnv, token } = await mainKeyEnv(["acme/*"]);
+    const first = await catalogPage("/v2/_catalog?n=1", token, testEnv);
+    const second = await catalogPage(pathOf(first.next), token, testEnv);
+    expect(second.repositories).toEqual(["acme/b"]);
+  });
+
+  test("never lists out-of-scope repositories on any page", async () => {
+    await seedManifests(["aaa/x", "acme/a", "other/c", "acme/b"]);
+    const { testEnv, token } = await mainKeyEnv(["acme/*"]);
+    const seen: string[] = [];
+    let path: string | null = "/v2/_catalog?n=1";
+    for (let i = 0; i < 6 && path !== null; i++) {
+      const page = await catalogPage(path, token, testEnv);
+      seen.push(...page.repositories);
+      path = page.next === null ? null : pathOf(page.next);
+    }
+    expect(seen).not.toContain("other/c");
+  });
+});
+
+describe("symlinked blob reads", () => {
+  test("a symlink into an out-of-scope repository is denied with 403", async () => {
+    await seedSymlinkedBlob();
+    const { testEnv, token } = await mainKeyEnv(["acme/*"]);
+    const res = await send(authorizedGet(`/v2/acme/app/blobs/${BLOB_DIGEST}`, token), testEnv);
+    expect(res.status).toBe(403);
+  });
+
+  test("the denied symlink response does not leak the blob bytes", async () => {
+    await seedSymlinkedBlob();
+    const { testEnv, token } = await mainKeyEnv(["acme/*"]);
+    const res = await send(authorizedGet(`/v2/acme/app/blobs/${BLOB_DIGEST}`, token), testEnv);
+    expect(await res.text()).not.toContain("layer-bytes");
+  });
+
+  test("a symlink into an in-scope repository is followed", async () => {
+    await seedSymlinkedBlob();
+    const { testEnv, token } = await mainKeyEnv(["acme/*", "other/*"]);
+    const res = await send(authorizedGet(`/v2/acme/app/blobs/${BLOB_DIGEST}`, token), testEnv);
+    expect(res.status).toBe(200);
+  });
+
+  test("an in-scope symlink serves the target bytes", async () => {
+    await seedSymlinkedBlob();
+    const { testEnv, token } = await mainKeyEnv(["*"]);
+    const res = await send(authorizedGet(`/v2/acme/app/blobs/${BLOB_DIGEST}`, token), testEnv);
+    expect(await res.text()).toBe("layer-bytes");
+  });
+});
+
+describe("denied response", () => {
+  test("carries the DENIED registry error code", async () => {
+    const { testEnv, token } = await mainKeyEnv(["acme/*"]);
+    const res = await send(authorizedGet("/v2/other/app/manifests/latest", token), testEnv);
+    const body = (await res.json()) as { errors: { code: string }[] };
+    expect(body.errors.map((e) => e.code)).toEqual(["DENIED"]);
+  });
+
+  test("an invalid token is still 401 with a challenge, not 403", async () => {
+    const { testEnv } = await mainKeyEnv(["acme/*"]);
+    const res = await send(authorizedGet("/v2/acme/app/manifests/latest", "not-a-token"), testEnv);
+    expect([res.status, res.headers.has("WWW-Authenticate")]).toEqual([401, true]);
+  });
+});
+
+describe("write routes outside the scope", () => {
+  const OUT_OF_SCOPE: [string, string][] = [
+    ["PUT", "/v2/other/app/manifests/latest"],
+    ["DELETE", "/v2/other/app/manifests/latest"],
+    ["POST", "/v2/other/app/blobs/uploads/"],
+    ["PATCH", "/v2/other/app/blobs/uploads/id"],
+    ["DELETE", `/v2/other/app/blobs/${BLOB_DIGEST}`],
+    ["POST", "/v2/other/app/gc"],
+    ["GET", `/v2/other/app/referrers/${BLOB_DIGEST}`],
+    ["HEAD", `/v2/other/app/blobs/${BLOB_DIGEST}`],
+  ];
+
+  test.each(OUT_OF_SCOPE)("%s %s is 403 for a push token scoped to acme/*", async (method, path) => {
+    const { testEnv, token } = await mainKeyEnv(["acme/*"], ["pull", "push"]);
+    const res = await send(request(method, path, { Authorization: basicAuth(token) }), testEnv);
+    expect(res.status).toBe(403);
+  });
+
+  test("a mount from an out-of-scope repository is 403 even when the target is in scope", async () => {
+    const { testEnv, token } = await mainKeyEnv(["acme/*"], ["pull", "push"]);
+    const path = `/v2/acme/app/blobs/uploads/?mount=${BLOB_DIGEST}&from=other/src`;
+    const res = await send(request("POST", path, { Authorization: basicAuth(token) }), testEnv);
+    expect(res.status).toBe(403);
+  });
+
+  test("a mount between in-scope repositories is not denied", async () => {
+    const { testEnv, token } = await mainKeyEnv(["acme/*"], ["pull", "push"]);
+    const path = `/v2/acme/app/blobs/uploads/?mount=${BLOB_DIGEST}&from=acme/src`;
+    const res = await send(request("POST", path, { Authorization: basicAuth(token) }), testEnv);
+    expect(res.status).not.toBe(403);
+  });
+});
+
+describe("other authentication modes", () => {
+  test("username and password users are not restricted by repository", async () => {
+    const testEnv = { ...env, USERNAME: "admin", PASSWORD: "secret" } as Env;
+    const auth = `Basic ${btoa("admin:secret")}`;
+    const res = await send(request("GET", "/v2/any/repo/tags/list", { Authorization: auth }), testEnv);
+    expect(res.status).not.toBe(403);
+  });
+});
+
+describe("concurrent requests", () => {
+  test("requests with different scopes do not see each other's scope", async () => {
+    const [privateKey, publicKey] = await RegistryTokens.createPrivateAndPublicKey();
+    const testEnv = { ...env, JWT_REGISTRY_TOKENS_PUBLIC_KEY: publicKey } as Env;
+    const acme = await mint(privateKey, ["pull"], ["acme/*"]);
+    const other = await mint(privateKey, ["pull"], ["other/*"]);
+    const statuses = await Promise.all([
+      send(authorizedGet("/v2/acme/app/tags/list", acme), testEnv),
+      send(authorizedGet("/v2/other/app/tags/list", acme), testEnv),
+      send(authorizedGet("/v2/acme/app/tags/list", other), testEnv),
+      send(authorizedGet("/v2/other/app/tags/list", other), testEnv),
+    ]).then((responses) => responses.map((r) => r.status === 403));
+    expect(statuses).toEqual([false, true, true, false]);
+  });
 });

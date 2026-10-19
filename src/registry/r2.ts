@@ -9,7 +9,8 @@ import {
   limit,
   split,
 } from "../chunk";
-import { InternalError, ManifestError, RangeError, ServerError } from "../errors";
+import { DeniedResponse, InternalError, ManifestError, RangeError, ServerError } from "../errors";
+import { repositoryMatchesScope } from "../repository-scope";
 import { SHA256_PREFIX_LEN, getSHA256, hexToDigest, isValidDigest } from "../user";
 import { readableToBlob, readerToBlob, wrap } from "../utils";
 import { BlobUnknownError, ManifestUnknownError } from "../v2-errors";
@@ -256,7 +257,11 @@ export class R2Registry implements Registry {
     };
   }
 
-  async listRepositories(limit?: number, last?: string): Promise<RegistryError | ListRepositoriesResponse> {
+  async listRepositories(
+    limit: number | undefined,
+    last: string | undefined,
+    scope: string[],
+  ): Promise<RegistryError | ListRepositoriesResponse> {
     // The idea in listRepositories is list all entries in the R2 bucket and map them to repositories.
     // The bucket also contains internal keys like _referrers/, but repository discovery only derives
     // repositories from manifest paths with the following shape:
@@ -298,6 +303,7 @@ export class R2Registry implements Registry {
       const repository = parts.slice(0, parts.length - 2).join("/");
 
       if (repositories.has(repository)) return;
+      if (!repositoryMatchesScope(repository, scope)) return;
       totalRecords++;
       repositories.add(repository);
       repositoriesOrder.push(repository);
@@ -690,7 +696,7 @@ export class R2Registry implements Registry {
     };
   }
 
-  async getLayer(name: string, digest: string): Promise<RegistryError | GetLayerResponse> {
+  async getLayer(name: string, digest: string, scope: string[]): Promise<RegistryError | GetLayerResponse> {
     const [res, err] = await wrap(this.env.REGISTRY.get(`${name}/blobs/${digest}`));
     if (err) {
       return wrapError("getLayer", err);
@@ -712,7 +718,10 @@ export class R2Registry implements Registry {
           response: new Response(JSON.stringify(BlobUnknownError), { status: 404 }),
         };
       }
-      return await this.env.REGISTRY_CLIENT.getLayer(linkName, linkDigest);
+      if (!repositoryMatchesScope(linkName, scope)) {
+        return { response: new DeniedResponse() };
+      }
+      return await this.env.REGISTRY_CLIENT.getLayer(linkName, linkDigest, scope);
     }
 
     return {

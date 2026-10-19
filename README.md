@@ -73,11 +73,53 @@ host and port are compared, so `https://registry.example`, `http://registry.exam
 and `registry.example` are equivalent, but `registry.example:8787` is a different
 registry from `registry.example`.
 
-**Give each deployment its own key pair.** This registry has no per-account or
-per-repository scoping: any token that verifies grants the full extent of its
-capabilities over the whole registry. Deployments sharing a
-`JWT_REGISTRY_TOKENS_PUBLIC_KEY` therefore form one trust domain, and the `aud` check
-is all that separates them.
+Every token must also carry a `repositories` claim listing what it may access:
+
+- `"*"` allows every repository.
+- `"acme/*"` allows everything under `acme/`, including nested names, but not `acme` itself.
+- `"acme/app"` allows exactly that repository.
+
+A missing, empty, or malformed `repositories` claim is rejected with `401`. A valid token
+used on a repository outside its scope gets `403`. `GET /v2/_catalog` lists only the
+repositories inside the scope, and a blob that is a mounted link into a repository outside
+the scope is also refused with `403`. A cross-repository mount needs both the target and
+the `from` repository in scope.
+
+**Give each deployment its own key pair.** Deployments sharing a
+`JWT_REGISTRY_TOKENS_PUBLIC_KEY` form one trust domain, and the `aud` check and the
+`repositories` scope are all that separate them.
+
+### Read-only tokens
+
+Set a second public key to accept pull-only tokens, signed by a different private key:
+
+`npx wrangler secret put JWT_REGISTRY_TOKENS_READ_ONLY_PUBLIC_KEY --env production`
+
+- A token that verifies against this key is always pull-only, whatever capabilities it claims.
+- It must carry `exp`, `aud`, and `repositories`.
+- The main key is tried first, so the two variables must hold different keys. If they are the same, the read-only key is ignored.
+- Setting either JWT key turns on JWT mode, which disables `USERNAME`/`PASSWORD` and `READONLY_USERNAME`/`READONLY_PASSWORD`. To push, also set `JWT_REGISTRY_TOKENS_PUBLIC_KEY` and use a token signed by its private key.
+- Keep the read-only private key with the service that issues customer licenses. It can only mint pull tokens.
+
+Generate a key pair and mint a token with the bundled script (Node 24 or later):
+
+```bash
+node scripts/token-generator.ts keygen
+
+node scripts/token-generator.ts mint \
+  --private-key "$PRIVATE_KEY" \
+  --aud registry.example.com \
+  --repo "acme/*" \
+  --repo "tools/cli" \
+  --account customer-42 \
+  --expires-days 365
+```
+
+Customers log in with any username and the token as the password:
+
+```bash
+docker login registry.example.com -u customer -p "$TOKEN"
+```
 
 ### Using with Docker
 

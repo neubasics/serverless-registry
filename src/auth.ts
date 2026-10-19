@@ -8,6 +8,7 @@ export type RegistryAuthProtocolTokenPayload = {
   exp: number;
   aud: string;
   iat?: number;
+  repositories?: string[];
 };
 
 export type AuthenticatorCheckCredentialsResponse = {

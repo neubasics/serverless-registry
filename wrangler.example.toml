@@ -18,6 +18,7 @@ r2_buckets = [
 
 [env.production.vars]
 JWT_REGISTRY_TOKENS_PUBLIC_KEY = ""
+JWT_REGISTRY_TOKENS_READ_ONLY_PUBLIC_KEY = ""
 
 # Secrets:
 # USERNAME/PASSWORD/READONLY_USERNAME/READONLY_PASSWORD if you want username/password based auth

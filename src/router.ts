@@ -19,6 +19,7 @@ import {
 } from "./registry/registry";
 import { RegistryHTTPClient } from "./registry/http";
 import { ociImageIndexContentType } from "./registry/r2";
+import { requestScope } from "./scope-enforcement";
 
 const maxReferrersListLimit = 1000;
 const isOpaqueReferrersCursor = (cursor: string) => cursor.startsWith("/v2/");
@@ -35,9 +36,11 @@ v2Router.get("/", async (_req, _env: Env) => {
 
 v2Router.get("/_catalog", async (req, env: Env) => {
   const { n, last } = req.query;
+  const scope = requestScope(req);
   const response = await env.REGISTRY_CLIENT.listRepositories(
     n ? parseInt(n?.toString()) : undefined,
     last?.toString(),
+    scope,
   );
   if ("response" in response) {
     return response.response;
@@ -360,7 +363,8 @@ v2Router.get("/:name+/referrers/:digest", async (req, env: Env) => {
 
 v2Router.get("/:name+/blobs/:digest", async (req, env: Env, context: ExecutionContext) => {
   const { name, digest } = req.params;
-  const res = await env.REGISTRY_CLIENT.getLayer(name, digest);
+  const scope = requestScope(req);
+  const res = await env.REGISTRY_CLIENT.getLayer(name, digest, scope);
   if (!("response" in res)) {
     return new Response(res.stream, {
       headers: {
@@ -368,6 +372,10 @@ v2Router.get("/:name+/blobs/:digest", async (req, env: Env, context: ExecutionCo
         "Content-Length": `${res.size}`,
       },
     });
+  }
+
+  if (res.response.status === 403) {
+    return res.response;
   }
 
   let layerResponse: GetLayerResponse | null = null;

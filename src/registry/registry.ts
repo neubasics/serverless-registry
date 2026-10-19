@@ -134,7 +134,11 @@ export interface Registry {
   manifestExists(namespace: string, tag: string): Promise<CheckManifestResponse | RegistryError>;
 
   // listing repositories in the registry
-  listRepositories(limit?: number, last?: string): Promise<ListRepositoriesResponse | RegistryError>;
+  listRepositories(
+    limit: number | undefined,
+    last: string | undefined,
+    scope: string[],
+  ): Promise<ListRepositoriesResponse | RegistryError>;
 
   // gets the manifest by namespace + digest
   getManifest(namespace: string, digest: string): Promise<GetManifestResponse | RegistryError>;
@@ -150,7 +154,7 @@ export interface Registry {
   layerExists(namespace: string, digest: string): Promise<CheckLayerResponse | RegistryError>;
 
   // get a layer stream from the registry
-  getLayer(namespace: string, digest: string): Promise<GetLayerResponse | RegistryError>;
+  getLayer(namespace: string, digest: string, scope: string[]): Promise<GetLayerResponse | RegistryError>;
 
   // list referrers for a subject digest
   listReferrers(

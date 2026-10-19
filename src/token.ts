@@ -6,6 +6,7 @@ import {
   Authenticator,
 } from "./auth";
 import { base64UrlDecode } from "./utils";
+import { parseRepositoriesClaim } from "./repository-scope";
 
 /**
  * Reduces an audience value to a canonical `host[:port]` string for comparison.
@@ -61,17 +62,45 @@ export function importKeyFromBase64(key: string): JsonWebKeyWithKid {
   return JSON.parse(base64UrlDecode(key)) as JsonWebKeyWithKid;
 }
 
-export async function newRegistryTokens(jwtPublicKey: string): Promise<RegistryTokens> {
-  return new RegistryTokens(importKeyFromBase64(jwtPublicKey));
+const parseOptionalKey = (encoded: string | undefined, name: string): JsonWebKeyWithKid | null => {
+  if (!encoded) {
+    return null;
+  }
+  try {
+    return importKeyFromBase64(encoded);
+  } catch (err) {
+    console.error(`${name} could not be parsed and is ignored: ${err instanceof Error ? err.message : String(err)}`);
+    return null;
+  }
+};
+
+const verifiesWith = async (token: string, key: JsonWebKeyWithKid | null): Promise<boolean> =>
+  key !== null && Boolean(await jwt.verify(token, key, { algorithm: "ES256" }));
+
+export async function newRegistryTokens(
+  jwtPublicKey: string | undefined,
+  jwtReadOnlyPublicKey?: string,
+): Promise<RegistryTokens> {
+  const main = parseOptionalKey(jwtPublicKey, "JWT_REGISTRY_TOKENS_PUBLIC_KEY");
+  if (jwtPublicKey && jwtPublicKey === jwtReadOnlyPublicKey) {
+    console.error(
+      "JWT_REGISTRY_TOKENS_READ_ONLY_PUBLIC_KEY is identical to JWT_REGISTRY_TOKENS_PUBLIC_KEY. The read-only verifier is disabled so tokens cannot bypass the pull-only restriction.",
+    );
+    return new RegistryTokens(main, null);
+  }
+  const readOnly = parseOptionalKey(jwtReadOnlyPublicKey, "JWT_REGISTRY_TOKENS_READ_ONLY_PUBLIC_KEY");
+  return new RegistryTokens(main, readOnly);
 }
 
 export class RegistryTokens implements Authenticator {
-  private jwtPublicKey: JsonWebKeyWithKid;
+  private jwtPublicKey: JsonWebKeyWithKid | null;
+  private jwtReadOnlyPublicKey: JsonWebKeyWithKid | null;
   authmode: string;
 
-  constructor(jwtPublicKey: JsonWebKeyWithKid) {
+  constructor(jwtPublicKey: JsonWebKeyWithKid | null, jwtReadOnlyPublicKey: JsonWebKeyWithKid | null = null) {
     this.authmode = "RegistryTokens";
     this.jwtPublicKey = jwtPublicKey;
+    this.jwtReadOnlyPublicKey = jwtReadOnlyPublicKey;
   }
 
   /**
@@ -111,7 +140,11 @@ export class RegistryTokens implements Authenticator {
     expirationMinutes: number,
     privateKeyString: string,
     registryUrl: string,
+    repositories: string[],
   ): Promise<string> {
+    if (parseRepositoriesClaim(repositories) === null) {
+      throw new Error("createToken: repositories must be a non-empty array of valid repository patterns");
+    }
     const privateKey = importKeyFromBase64(privateKeyString);
     // password is the signed JWT from the tokenPayload. Clients would treat this as an opaque identifier
     const tokenPayload: RegistryAuthProtocolTokenPayload = {
@@ -120,6 +153,7 @@ export class RegistryTokens implements Authenticator {
       capabilities: caps,
       exp: Math.floor(Date.now() / 1000) + 60 * expirationMinutes,
       aud: registryUrl,
+      repositories,
     };
 
     const token = await jwt.sign(tokenPayload, privateKey, {
@@ -141,8 +175,9 @@ export class RegistryTokens implements Authenticator {
     payload: RegistryAuthProtocolTokenPayload | null;
   }> {
     try {
-      // first verify the JWT
-      if (!(await jwt.verify(token, this.jwtPublicKey, { algorithm: "ES256" }))) {
+      const verifiedWithMainKey = await verifiesWith(token, this.jwtPublicKey);
+      const fromReadOnlyKey = !verifiedWithMainKey && (await verifiesWith(token, this.jwtReadOnlyPublicKey));
+      if (!verifiedWithMainKey && !fromReadOnlyKey) {
         console.warn("verifyToken: jwt.verify() failed");
         return { verified: false, payload: null };
       }
@@ -151,10 +186,24 @@ export class RegistryTokens implements Authenticator {
       const decoded = jwt.decode(token);
       const payload = decoded.payload as RegistryAuthProtocolTokenPayload;
 
+      if (typeof payload.exp !== "number") {
+        console.warn("verifyToken: failed jwt verification: token is missing 'exp'");
+        return { verified: false, payload: null };
+      }
+
+      if (fromReadOnlyKey) {
+        payload.capabilities = ["pull"];
+      }
+
       // A valid signature only proves the token came from a trusted issuer. It
       // says nothing about which registry the issuer minted it for, so bind the
       // token to this registry before honouring any of its capabilities.
       if (!RegistryTokens.verifyAudience(request, payload)) {
+        return { verified: false, payload: null };
+      }
+
+      if (parseRepositoriesClaim(payload.repositories) === null) {
+        console.warn("verifyToken: failed jwt verification: missing or malformed 'repositories' claim");
         return { verified: false, payload: null };
       }
 
@@ -176,9 +225,7 @@ export class RegistryTokens implements Authenticator {
    * `createToken()` records the target registry in the `aud` claim. Without
    * this check, every registry that trusts the same `JWT_REGISTRY_TOKENS_PUBLIC_KEY`
    * accepts tokens minted for any of the others, so a token holder on one
-   * registry can cross into another (for example dev into prod). This registry
-   * applies no per-account or per-repository scoping, so such a token grants
-   * the full extent of its capabilities against the whole target registry.
+   * registry can cross into another (for example dev into prod).
    *
    * Tokens without a usable `aud` are rejected: `aud` is a required field of
    * RegistryAuthProtocolTokenPayload and is always set by `createToken()`, so

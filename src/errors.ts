@@ -22,6 +22,28 @@ export class AuthErrorResponse extends Response {
   }
 }
 
+export class DeniedResponse extends Response {
+  constructor(message = "requested access to the resource is denied") {
+    super(
+      JSON.stringify({
+        errors: [
+          {
+            code: "DENIED",
+            message,
+            detail: null,
+          },
+        ],
+      }),
+      {
+        status: 403,
+        headers: {
+          "content-type": "application/json;charset=UTF-8",
+        },
+      },
+    );
+  }
+}
+
 export class RangeError extends Response {
   constructor(stateHash: string, state: State) {
     super(

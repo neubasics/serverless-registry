@@ -3,7 +3,8 @@
  */
 
 import { Router } from "itty-router";
-import { AuthErrorResponse, InternalError } from "./src/errors";
+import { AuthErrorResponse, DeniedResponse, InternalError } from "./src/errors";
+import { isRequestAuthorized, scopeOfPayload, setRequestScope } from "./src/scope-enforcement";
 import v2Router from "./src/router";
 import { authenticationMethodFromEnv } from "./src/authentication-method";
 import { Registry } from "./src/registry/registry";
@@ -17,6 +18,7 @@ export interface Env {
   REGISTRY: R2Bucket;
   ENVIRONMENT: string;
   JWT_REGISTRY_TOKENS_PUBLIC_KEY?: string;
+  JWT_REGISTRY_TOKENS_READ_ONLY_PUBLIC_KEY?: string;
   USERNAME?: string;
   PASSWORD?: string;
   READONLY_USERNAME?: string;
@@ -50,6 +52,13 @@ export default {
     if (!credentials.verified) {
       console.warn(`Not Authorized. authmode=${authMethod.authmode}. verified=false`);
       return new AuthErrorResponse(request);
+    }
+
+    const scope = scopeOfPayload(credentials.payload);
+    setRequestScope(request, scope);
+    if (!isRequestAuthorized(request, scope)) {
+      console.warn(`Forbidden. ${request.method} ${request.url} is outside the token repository scope`);
+      return new DeniedResponse();
     }
 
     env.REGISTRY_CLIENT = new R2Registry(env);
