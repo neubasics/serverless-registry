@@ -3,12 +3,12 @@ import { parseArgs } from "node:util";
 
 const USAGE = `Usage:
   node scripts/token-generator.ts keygen
-  node scripts/token-generator.ts mint --private-key <base64> --aud <registry host> --repo <pattern> [--repo <pattern>...] [--capability <pull|push>...] [--account <id>] [--expires-days <n>]`;
+  node scripts/token-generator.ts mint --private-key <base64> --aud <registry host> --repo <pattern> [--repo <pattern>...] [--capability <pull|push>...] [--account <id>] [--expires-minutes <n>]`;
 
 const CAPABILITIES = ["pull", "push"] as const;
 type Capability = (typeof CAPABILITIES)[number];
 
-const SECONDS_PER_DAY = 24 * 60 * 60;
+const SECONDS_PER_MINUTE = 60;
 
 const toBase64Url = (input: Buffer | string): string => Buffer.from(input).toString("base64url");
 
@@ -34,22 +34,22 @@ const mint = (args: string[]): void => {
       "capability": { type: "string", multiple: true },
       "aud": { type: "string" },
       "account": { type: "string", default: "customer" },
-      "expires-days": { type: "string", default: "365" },
+      "expires-minutes": { type: "string", default: "5" },
     },
   });
 
   const encodedKey = values["private-key"];
   const repositories = values.repo;
   const aud = values.aud;
-  const days = Number(values["expires-days"]);
+  const minutes = Number(values["expires-minutes"]);
   const requested = values.capability ?? ["pull"];
   const capabilities = requested.filter((cap): cap is Capability => (CAPABILITIES as readonly string[]).includes(cap));
   if (
     !encodedKey ||
     !repositories?.length ||
     !aud ||
-    !Number.isFinite(days) ||
-    days <= 0 ||
+    !Number.isFinite(minutes) ||
+    minutes <= 0 ||
     capabilities.length === 0 ||
     capabilities.length !== requested.length
   ) {
@@ -63,7 +63,7 @@ const mint = (args: string[]): void => {
     account_id: values.account,
     capabilities,
     aud,
-    exp: Math.floor(Date.now() / 1000) + Math.floor(days * SECONDS_PER_DAY),
+    exp: Math.floor(Date.now() / 1000) + Math.floor(minutes * SECONDS_PER_MINUTE),
     repositories,
   };
   const signingInput = `${toBase64Url(JSON.stringify(header))}.${toBase64Url(JSON.stringify(payload))}`;
