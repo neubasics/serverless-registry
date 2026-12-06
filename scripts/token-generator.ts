@@ -3,7 +3,10 @@ import { parseArgs } from "node:util";
 
 const USAGE = `Usage:
   node scripts/token-generator.ts keygen
-  node scripts/token-generator.ts mint --private-key <base64> --aud <registry host> --repo <pattern> [--repo <pattern>...] [--account <id>] [--expires-days <n>]`;
+  node scripts/token-generator.ts mint --private-key <base64> --aud <registry host> --repo <pattern> [--repo <pattern>...] [--capability <pull|push>...] [--account <id>] [--expires-days <n>]`;
+
+const CAPABILITIES = ["pull", "push"] as const;
+type Capability = (typeof CAPABILITIES)[number];
 
 const SECONDS_PER_DAY = 24 * 60 * 60;
 
@@ -28,6 +31,7 @@ const mint = (args: string[]): void => {
     options: {
       "private-key": { type: "string" },
       "repo": { type: "string", multiple: true },
+      "capability": { type: "string", multiple: true },
       "aud": { type: "string" },
       "account": { type: "string", default: "customer" },
       "expires-days": { type: "string", default: "365" },
@@ -38,7 +42,17 @@ const mint = (args: string[]): void => {
   const repositories = values.repo;
   const aud = values.aud;
   const days = Number(values["expires-days"]);
-  if (!encodedKey || !repositories?.length || !aud || !Number.isFinite(days) || days <= 0) {
+  const requested = values.capability ?? ["pull"];
+  const capabilities = requested.filter((cap): cap is Capability => (CAPABILITIES as readonly string[]).includes(cap));
+  if (
+    !encodedKey ||
+    !repositories?.length ||
+    !aud ||
+    !Number.isFinite(days) ||
+    days <= 0 ||
+    capabilities.length === 0 ||
+    capabilities.length !== requested.length
+  ) {
     return fail(USAGE);
   }
 
@@ -47,7 +61,7 @@ const mint = (args: string[]): void => {
   const payload = {
     username: "v0",
     account_id: values.account,
-    capabilities: ["pull"],
+    capabilities,
     aud,
     exp: Math.floor(Date.now() / 1000) + Math.floor(days * SECONDS_PER_DAY),
     repositories,
