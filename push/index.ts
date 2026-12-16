@@ -1,8 +1,14 @@
 import { $, CryptoHasher, file, write } from "bun";
 import { extract } from "tar";
+import plimit from "p-limit";
 
 import stream from "node:stream";
-import { mkdir } from "node:fs/promises";
+import zlib from "node:zlib";
+import path from "node:path";
+import { mkdir, rename, rm } from "node:fs/promises";
+
+import { pushOci } from "./push-oci";
+import { basicAuth, createRegistryClient, resolveProto, withRetries } from "./registry";
 
 const username = process.env["USERNAME_REGISTRY"];
 async function read(stream: stream.Readable): Promise<string> {
@@ -30,13 +36,30 @@ if (!username || !password) {
   }
 }
 
-const image = process.argv[2];
-if (image === undefined) {
-  console.error("Usage: bun run index.ts <image>");
-  process.exit(1);
+const proto = resolveProto();
+const cred = basicAuth(username, password);
+
+if (process.argv[2] === "--oci") {
+  const [layout, ...refs] = process.argv.slice(3);
+  if (layout === undefined || refs.length === 0) {
+    console.error("Usage: bun run index.ts --oci <oci-layout-dir|oci.tar> <image-ref> [<image-ref>...]");
+    process.exit(1);
+  }
+
+  try {
+    await pushOci(layout, refs, cred, proto);
+  } catch (err) {
+    console.error(err);
+    process.exit(1);
+  }
+  process.exit(0);
 }
 
-// Check if the image has already been saved from Docker
+const image = process.argv[2];
+if (image === undefined) {
+  console.error("Usage: bun run index.ts <image>\n       bun run index.ts --oci <oci-layout-dir|oci.tar> <image-ref>...");
+  process.exit(1);
+}
 
 console.log("Preparing image...");
 const imageMetadataRes = await $`docker images --format "{{ .ID }}" ${image}`.quiet();
@@ -84,7 +107,6 @@ type DockerSaveConfigManifest = {
   Layers: string[];
 }[];
 
-import path from "path";
 const manifests = (await Bun.file(path.join(imagePath, "manifest.json")).json()) as DockerSaveConfigManifest;
 
 if (manifests.length == 0) {
@@ -96,10 +118,7 @@ if (manifests.length > 1) {
   console.warn("Manifest resolved to multiple images, picking the first one");
 }
 
-import plimit from "p-limit";
 const pool = plimit(5);
-import zlib from "node:zlib";
-import { rename, rm } from "node:fs/promises";
 
 const cacheFolder = ".cache";
 
@@ -109,7 +128,6 @@ const [manifest] = manifests;
 const tasks = [];
 
 console.log("Compressing...");
-// Iterate through every layer, read it and compress to a file
 for (const layer of manifest.Layers) {
   tasks.push(
     pool(async () => {
@@ -131,7 +149,7 @@ for (const layer of manifest.Layers) {
       }
 
       const inprogressPath = path.join(cacheFolder, layerName + "-in-progress");
-      await rm(inprogressPath, { recursive: true });
+      await rm(inprogressPath, { recursive: true, force: true });
 
       const hasher = new Bun.CryptoHasher("sha256");
       const cacheWriter = file(inprogressPath).writer();
@@ -155,7 +173,6 @@ for (const layer of manifest.Layers) {
                 // We need to back-off with the writes
                 if (!needsWriteBackoff) {
                   const onDrain = () => {
-                    // Remove event listener when it finishes
                     gzipStream.off("drain", onDrain);
                     res();
                   };
@@ -168,15 +185,12 @@ for (const layer of manifest.Layers) {
               });
             },
             async close() {
-              // Flush before end
               await new Promise((resFlush) => gzipStream.flush(() => resFlush(true)));
-              // End the stream
               await new Promise<void>((res) => gzipStream.end(res));
             },
           }),
         );
 
-      // Wait until the gzipStream has finished all the piping
       await new Promise((res) => gzipStream.on("end", () => res(true)));
 
       const digest = hasher.digest("hex");
@@ -193,11 +207,6 @@ const configDigest = new CryptoHasher("sha256").update(config).digest("hex");
 
 const compressedDigests = await Promise.all(tasks);
 
-const proto = process.env["INSECURE_HTTP_PUSH"] === "true" ? "http" : "https";
-if (proto === "http") {
-  console.error("!! Using plain HTTP !!");
-}
-
 const pushTasks = [];
 const url = new URL(proto + "://" + image);
 const imageHost = url.host;
@@ -206,119 +215,13 @@ const imageRepositoryPath = imageRepositoryPathParts.slice(0, imageRepositoryPat
 const tag =
   imageRepositoryPathParts.length > 1 ? imageRepositoryPathParts[imageRepositoryPathParts.length - 1] : "latest";
 
-import fetchNode from "node-fetch";
-import { ReadableLimiter } from "./limiter";
-
-const cred = `Basic ${btoa(`${username}:${password}`)}`;
-
 console.log("Starting push to remote");
-// pushLayer accepts the target digest, the stream to read from, and the total layer size.
-// It will do the entire push process by itself.
-async function pushLayer(layerDigest: string, readableStream: ReadableStream, totalLayerSize: number) {
-  const headers = new Headers({
-    authorization: cred,
-  });
-  const layerExistsURL = `${proto}://${imageHost}/v2${imageRepositoryPath}/blobs/${layerDigest}`;
-  const layerExistsResponse = await fetch(layerExistsURL, {
-    headers,
-    method: "HEAD",
-  });
-
-  if (!layerExistsResponse.ok && layerExistsResponse.status !== 404) {
-    throw new Error(`${layerExistsURL} responded ${layerExistsResponse.status}: ${await layerExistsResponse.text()}`);
-  }
-
-  if (layerExistsResponse.ok) {
-    console.log(`${layerDigest} already exists...`);
-    return;
-  }
-
-  const createUploadURL = `${proto}://${imageHost}/v2${imageRepositoryPath}/blobs/uploads/`;
-  const createUploadResponse = await fetch(createUploadURL, {
-    headers,
-    method: "POST",
-  });
-  if (!createUploadResponse.ok) {
-    throw new Error(
-      `${createUploadURL} responded ${createUploadResponse.status}: ${await createUploadResponse.text()}`,
-    );
-  }
-
-  const maxChunkLength = +(createUploadResponse.headers.get("oci-chunk-max-length") ?? 100 * 1024 * 1024);
-  if (isNaN(maxChunkLength)) {
-    throw new Error(`oci-chunk-max-length header is malformed (not a number)`);
-  }
-
-  const reader = readableStream.getReader();
-  const uploadId = createUploadResponse.headers.get("docker-upload-uuid");
-  if (uploadId === null) {
-    throw new Error("Docker-Upload-UUID not defined in headers");
-  }
-
-  function parseLocation(location: string) {
-    if (location.startsWith("/")) {
-      return `${proto}://${imageHost}${location}`;
-    }
-
-    return location;
-  }
-
-  let location = createUploadResponse.headers.get("location") ?? `/v2${imageRepositoryPath}/blobs/uploads/${uploadId}`;
-  const maxToWrite = Math.min(maxChunkLength, totalLayerSize);
-  let end = Math.min(maxChunkLength, totalLayerSize);
-  let written = 0;
-  let previousReadable: ReadableLimiter | undefined;
-  let totalLayerSizeLeft = totalLayerSize;
-  while (totalLayerSizeLeft > 0) {
-    const range = `0-${Math.min(end, totalLayerSize) - 1}`;
-    const current = new ReadableLimiter(reader as ReadableStreamDefaultReader, maxToWrite, previousReadable);
-    const patchChunkUploadURL = parseLocation(location);
-    // we have to do fetchNode because Bun doesn't allow setting custom Content-Length.
-    // https://github.com/oven-sh/bun/issues/10507
-    const patchChunkResult = await fetchNode(patchChunkUploadURL, {
-      method: "PATCH",
-      body: current,
-      headers: new Headers({
-        "range": range,
-        "authorization": cred,
-        "content-length": `${Math.min(totalLayerSizeLeft, maxToWrite)}`,
-      }),
-    });
-    if (!patchChunkResult.ok) {
-      throw new Error(
-        `uploading chunk ${patchChunkUploadURL} returned ${patchChunkResult.status}: ${await patchChunkResult.text()}`,
-      );
-    }
-
-    const rangeResponse = patchChunkResult.headers.get("range");
-    if (rangeResponse !== range) {
-      throw new Error(`unexpected Range header ${rangeResponse}, expected ${range}`);
-    }
-
-    previousReadable = current;
-    totalLayerSizeLeft -= previousReadable.written;
-    written += previousReadable.written;
-    end += previousReadable.written;
-    location = patchChunkResult.headers.get("location") ?? location;
-    if (totalLayerSizeLeft != 0) console.log(layerDigest + ":", totalLayerSizeLeft, "upload bytes left.");
-  }
-
-  const range = `0-${written - 1}`;
-  const uploadURL = new URL(parseLocation(location));
-  uploadURL.searchParams.append("digest", layerDigest);
-  const response = await fetch(uploadURL.toString(), {
-    method: "PUT",
-    headers: new Headers({
-      Range: range,
-      Authorization: cred,
-    }),
-  });
-  if (!response.ok) {
-    throw new Error(`${uploadURL.toString()} failed with ${response.status}: ${await response.text()}`);
-  }
-
-  console.log("Pushed", layerDigest);
-}
+const { pushBlob: pushLayer, pushManifest } = createRegistryClient({
+  proto,
+  host: imageHost,
+  repository: imageRepositoryPath.replace(/^\//, ""),
+  cred,
+});
 
 const layersManifest = [] as {
   readonly mediaType: "application/vnd.oci.image.layer.v1.tar+gzip";
@@ -327,45 +230,34 @@ const layersManifest = [] as {
 }[];
 
 for (const compressedDigest of compressedDigests) {
-  let layer = file(path.join(cacheFolder, compressedDigest));
+  const digest = `sha256:${compressedDigest}` as const;
+  const layerPath = path.join(cacheFolder, compressedDigest);
+  const layerSize = file(layerPath).size;
   layersManifest.push({
     mediaType: "application/vnd.oci.image.layer.v1.tar+gzip",
-    size: layer.size,
-    digest: `sha256:${compressedDigest}`,
+    size: layerSize,
+    digest,
   } as const);
-  pushTasks.push(
-    pool(async () => {
-      const maxRetries = +(process.env["MAX_RETRIES"] ?? 3);
-      if (isNaN(maxRetries)) throw new Error("MAX_RETRIES is not a number");
-
-      for (let i = 0; i < maxRetries; i++) {
-        const digest = `sha256:${compressedDigest}`;
-        const stream = layer.stream();
-        try {
-          await pushLayer(digest, stream, layer.size);
-          return;
-        } catch (err) {
-          console.error(digest, "failed to upload", maxRetries - i - 1, "left...", err);
-          layer = file(path.join(cacheFolder, compressedDigest));
-        }
-      }
-    }),
-  );
+  pushTasks.push(pool(() => withRetries(digest, () => pushLayer(digest, file(layerPath).stream(), layerSize))));
 }
 
+// Sizes and the stream must use bytes, not characters (config can contain non-ASCII).
+const configBytes = Buffer.from(config);
 pushTasks.push(
-  pool(async () => {
-    await pushLayer(
-      `sha256:${configDigest}`,
-      new ReadableStream({
-        pull(controller) {
-          controller.enqueue(config);
-          controller.close();
-        },
-      }),
-      config.length,
-    );
-  }),
+  pool(() =>
+    withRetries(`sha256:${configDigest}`, () =>
+      pushLayer(
+        `sha256:${configDigest}`,
+        new ReadableStream({
+          pull(controller) {
+            controller.enqueue(configBytes);
+            controller.close();
+          },
+        }),
+        configBytes.length,
+      ),
+    ),
+  ),
 );
 
 const promises = await Promise.allSettled(pushTasks);
@@ -380,28 +272,12 @@ const manifestObject = {
   mediaType: "application/vnd.oci.image.manifest.v1+json",
   config: {
     mediaType: "application/vnd.oci.image.config.v1+json",
-    size: config.length,
+    size: configBytes.length,
     digest: `sha256:${configDigest}`,
   },
   layers: layersManifest,
 } as const;
 
-const manifestUploadURL = `${proto}://${imageHost}/v2${imageRepositoryPath}/manifests/${tag}`;
-const responseManifestUpload = await fetch(manifestUploadURL, {
-  headers: {
-    "authorization": cred,
-    "content-type": manifestObject.mediaType,
-  },
-  body: JSON.stringify(manifestObject),
-  method: "PUT",
-});
-
-if (!responseManifestUpload.ok) {
-  throw new Error(
-    `manifest upload ${manifestUploadURL} returned ${
-      responseManifestUpload.status
-    }: ${await responseManifestUpload.text()}`,
-  );
-}
+await pushManifest(tag, manifestObject.mediaType, JSON.stringify(manifestObject));
 console.log(manifestObject);
 console.log("OK");

@@ -1,57 +1,67 @@
 # Push chunked images to serverless-registry
 
-This is a pretty simple tool that allows you to push docker images to serverless-registry
-when the layers are too big.
+Pushes Docker images to serverless-registry when layers exceed the Worker request body limit. Each layer is
+uploaded in chunks sized by the registry's `oci-chunk-max-length` header.
 
-## How to run
+Only `Basic` auth is supported. A JWT from `scripts/token-generator.ts` works as the password.
+
+## Usage
 
 ```bash
 bun install
 ```
 
-Then:
+Single-platform image from the local Docker daemon:
 
 ```bash
-docker tag my-image:latest $IMAGE_URI
-echo $PASSWORD | USERNAME_REGISTRY=<your-configured-username> bun run index.ts $IMAGE_URI
+echo $PASSWORD | USERNAME_REGISTRY=<user> bun run index.ts registry.example.com/my-repo:1.2.3
 ```
 
-## How does it work
+Multi-platform image (`--oci`). Build to an OCI tarball instead of pushing from BuildKit, which sends each layer
+in one request and fails with `413 Payload Too Large` behind Cloudflare:
 
-It exports the image using `docker save`, then pushes each layer to the registry.
-It only supports `Basic` authentication as it's the one that serverless-registry uses.
+```bash
+docker buildx build --platform linux/amd64,linux/arm64 --output type=oci,dest=image-oci.tar .
 
-It's able to chunk layers depending on the header `oci-chunk-max-length` returned by the registry when the client
-creates an upload.
+echo $PASSWORD | USERNAME_REGISTRY=<user> bun run index.ts --oci image-oci.tar \
+  registry.example.com/my-repo:1.2.3 registry.example.com/my-repo:latest
+```
 
-## Interesting output folders
+`--oci` takes a tarball or an extracted layout directory, then one or more refs. All refs must share the same
+host and repository and differ only by tag.
 
-- Every \*.tar in the push folder is the exported image from docker, which is extracted into `.cache`.
-- Then it's compressed to gzip and saved into `.cache`. Files that end in `-ptr` have a digest in the content that
-  refers to another layer in the folder.
+## Environment variables
 
-There is a few more workarounds in the code like having to use node-fetch as Bun overrides the Content-Length
-header from the caller.
+| Variable             | Default | Description                                                     |
+| -------------------- | ------- | --------------------------------------------------------------- |
+| `USERNAME_REGISTRY`  | -       | Basic auth username. The password is read from stdin.           |
+| `SKIP_AUTH`          | unset   | Continue without credentials.                                   |
+| `INSECURE_HTTP_PUSH` | `false` | `true` pushes over plain HTTP, for local registries.            |
+| `MAX_RETRIES`        | `3`     | Attempts per blob and manifest. The push fails after the last.  |
+| `PUSH_CONCURRENCY`   | `5`     | Parallel blob uploads. `--oci` only, the default mode uses 5.   |
 
-This pushing tool is just a workaround on the Worker limitation in request body.
+## How it works
 
-## Pushing locally
+**Default mode** runs `docker save`, extracts it to `.output-image`, gzips each layer into `.cache` (`-ptr` files
+hold the digest of the compressed layer), then pushes the layers, the config and a single manifest. It pushes the
+first platform only.
 
-To push to a localhost registry you need to set the environment variable INSECURE_HTTP_PUSH=true.
+**`--oci` mode** pushes the layout exactly as BuildKit wrote it, so digests don't change and nothing is
+recompressed. It pushes every blob (largest first, skipping ones the registry has), then the per-platform and
+attestation manifests, then the index under each tag. Re-running a push is safe. Nothing is written outside a
+temporary directory, which is removed afterwards.
 
-## Other options?
+**zstd:** not needed. Chunking handles big layers regardless of compression. To use it anyway, build with
+`--output type=oci,dest=image-oci.tar,compression=zstd,force-compression=true`. Clients need zstd support to pull.
 
-If the reader is interested, there is more options or alternatives to have a faster pushing chunk tool:
+## Alternatives
 
-1. We could redesign this tool to run with the Docker overlay storage. The biggest con is having to run a
-   privileged docker container that uses https://github.com/justincormack/nsenter1 to access the Docker storage.
-
-2. Create a localhost proxy that understands V2 registry protocol, and chunks things accordingly. The con is that
-   docker has issues pushing to localhost registries.
-
-3. Use podman like described in this [very informative Github comment](https://github.com/cloudflare/serverless-registry/issues/42#issuecomment-2366997382).
+1. Run against the Docker overlay storage. This needs a privileged container using
+   [nsenter1](https://github.com/justincormack/nsenter1) to reach the Docker storage.
+2. A localhost proxy that speaks the V2 protocol and chunks. Docker has issues pushing to localhost registries.
+3. Use podman, see this [GitHub comment](https://github.com/cloudflare/serverless-registry/issues/42#issuecomment-2366997382).
 
 ## Improvements
 
-1. Use zstd instead.
-2. Have a better unit test suite.
+1. zstd in the default mode.
+2. A better unit test suite.
